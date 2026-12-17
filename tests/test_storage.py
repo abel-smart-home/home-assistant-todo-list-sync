@@ -1,6 +1,7 @@
 """Storage safety and migration tests."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -52,3 +53,40 @@ async def test_storage_can_be_removed_with_config_entry(
     sync_storage = storage.SyncStorage(SimpleNamespace(), "entry-id")
     await sync_storage.async_remove()
     assert sync_storage._store.removed is True
+
+
+@pytest.mark.asyncio
+async def test_v0110_storage_round_trips_without_schema_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store_factory = Mock(side_effect=FakeStore)
+    monkeypatch.setattr(storage, "Store", store_factory)
+    hass = SimpleNamespace()
+    sync_storage = storage.SyncStorage(hass, "entry-id")
+    stable_record = {
+        "initialized": True,
+        "enabled": False,
+        "shadow": {"milk": {"summary": "Milk", "status": "completed"}},
+        "last_sync": "2026-12-16T01:02:03+00:00",
+        "last_error": None,
+        "last_error_category": None,
+        "last_error_operation": None,
+        "last_error_side": None,
+        "last_error_type": None,
+        "last_periodic_verification": "2026-12-16T01:02:03+00:00",
+        "last_periodic_verification_attempt": "2026-12-16T01:02:02+00:00",
+        "last_periodic_verification_result": "synchronized",
+        "last_periodic_refresh_mode": "alexa_full_sync",
+        "periodic_verification_count": 2431,
+        "retry_count_total": 47,
+        "last_retry": "2026-12-16T01:02:02+00:00",
+        "last_retry_result": "recovered",
+    }
+    sync_storage._store.data = stable_record
+
+    await sync_storage.async_save(**await sync_storage.async_load())
+
+    assert sync_storage._store.data == stable_record
+    store_factory.assert_called_once_with(
+        hass, 1, "todo_list_sync.entry-id", private=True, atomic_writes=True
+    )
