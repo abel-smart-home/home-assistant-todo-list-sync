@@ -19,5 +19,8 @@ async def async_get_config_entry_diagnostics(
             "title": entry.title,
             "options": dict(entry.options),
         },
-        "runtime": manager.diagnostics,
+        "runtime": {
+            **manager.diagnostics,
+            "operation_timings": manager.operation_timings,
+        },
     }

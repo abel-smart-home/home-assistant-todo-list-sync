@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.11-alpha.1 — Experimental diagnostics
+
+- Provider refresh failures retain the existing sync error category and report the failing phase, original exception type, and classification when the exception provides enough information. The metadata is limited to these fields.
+- Downloaded integration diagnostics include `runtime.operation_timings` for the sync pass, provider refresh, and confirmation on each side. Each operation separates the latest attempt, success, and failure and measures elapsed seconds using a monotonic clock. A running attempt has no final duration. These fields reset on integration reload or Home Assistant restart.
+- Synchronization, retry schedules, configuration, and persistent storage keep the behavior and format of `0.1.10`. See the GitHub pre-release notes for opt-in installation, backup, and rollback instructions.
+
 ## 0.1.9 — 2026-08-31
 
 Home Assistant startup-listener lifecycle hotfix.

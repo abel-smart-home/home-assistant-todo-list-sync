@@ -1,16 +1,23 @@
 """Focused manager recovery tests without real providers."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from homeassistant.components.todo import TodoItem, TodoItemStatus
 from homeassistant.core import CoreState
 
 from custom_components.todo_list_sync import manager as manager_module
+from custom_components.todo_list_sync import refresh, timing
 from custom_components.todo_list_sync.const import (
     CONF_PRIMARY_ENTITY,
     CONF_SECONDARY_ENTITY,
+    CONF_VERIFICATION_INTERVAL,
     SyncStatus,
+)
+from custom_components.todo_list_sync.diagnostics import (
+    async_get_config_entry_diagnostics,
 )
 from custom_components.todo_list_sync.manager import SyncFailure, TodoListSyncManager
 from custom_components.todo_list_sync.model import SyncItem
@@ -381,3 +388,232 @@ def test_state_listener_updates_repairs_on_existence_changes_even_if_unavailable
         )
     )
     repair.assert_called_once_with("secondary", "todo.secondary")
+
+
+@pytest.fixture
+def pair(monkeypatch: pytest.MonkeyPatch):
+    """Run the real manager against two simulated to-do lists and a fake clock."""
+    shared = TodoItem(uid="milk", summary="Milk", status=TodoItemStatus.NEEDS_ACTION)
+    lists = {
+        f"todo.{side}": SimpleNamespace(
+            todo_items=[shared], supported_features=manager_module._REQUIRED_FEATURES
+        )
+        for side in ("primary", "secondary")
+    }
+    clock = SimpleNamespace(seconds=0.0)
+
+    async def call_service(domain, service, payload, *, blocking):
+        assert domain == "todo"
+        assert blocking is True
+        items = lists[payload["entity_id"]].todo_items
+        token = payload["item"]
+        if service == "add_item":
+            items.append(
+                TodoItem(uid=token, summary=token, status=TodoItemStatus.NEEDS_ACTION)
+            )
+        elif service == "remove_item":
+            items[:] = [item for item in items if item.uid not in token]
+        else:
+            assert service == "update_item"
+            for index, item in enumerate(items):
+                if item.uid == token:
+                    items[index] = TodoItem(
+                        uid=item.uid, summary=item.summary, status=payload["status"]
+                    )
+        clock.seconds += 0.25
+
+    async def full_sync():
+        clock.seconds += 1.25
+
+    provider = SimpleNamespace(
+        sync_todo_list_items=AsyncMock(side_effect=full_sync),
+        async_update_listeners=Mock(),
+    )
+    registry_entry = SimpleNamespace(config_entry_id="cfg", platform="alexa_devices")
+    monkeypatch.setattr(
+        refresh.er,
+        "async_get",
+        lambda _hass: SimpleNamespace(async_get=lambda _entity_id: registry_entry),
+    )
+    hass = _hass()
+    hass.config_entries = SimpleNamespace(
+        async_get_entry=lambda _entry_id: SimpleNamespace(runtime_data=provider)
+    )
+    hass.services = SimpleNamespace(async_call=AsyncMock(side_effect=call_service))
+    hass.async_create_task = lambda coro, name: asyncio.create_task(coro, name=name)
+    monkeypatch.setattr(timing, "monotonic", lambda: clock.seconds)
+    monkeypatch.setattr(manager_module, "SyncStorage", lambda *_args: FakeStorage())
+    entry = _entry()
+    entry.options[CONF_VERIFICATION_INTERVAL] = 60
+    sync_manager = TodoListSyncManager(hass, entry)
+    entry.runtime_data = sync_manager
+    sync_manager._initialized = True
+    sync_manager._shadow = {"milk": SyncItem("Milk")}
+    monkeypatch.setattr(sync_manager, "_get_todo_entity", lists.get)
+    monkeypatch.setattr(sync_manager, "_notify_entities", Mock())
+    monkeypatch.setattr(sync_manager, "_bind_todo_item_listeners", Mock())
+    monkeypatch.setattr(sync_manager, "_update_missing_repairs", Mock())
+    monkeypatch.setattr(sync_manager, "_is_entity_available", lambda _id: True)
+    original_match = sync_manager._target_matches
+
+    def timed_match(*args, **kwargs):
+        clock.seconds += 0.125
+        return original_match(*args, **kwargs)
+
+    monkeypatch.setattr(sync_manager, "_target_matches", timed_match)
+    return sync_manager, lists, provider, clock
+
+
+@pytest.mark.asyncio
+async def test_bidirectional_crud_and_operation_timings(pair) -> None:
+    sync_manager, lists, provider, _clock = pair
+    sync_manager._shadow["bread"] = SyncItem("Bread")
+    primary, secondary = lists["todo.primary"], lists["todo.secondary"]
+    primary.todo_items = [
+        TodoItem(uid="milk", summary="Milk", status=TodoItemStatus.COMPLETED),
+        TodoItem(uid="bread", summary="Bread", status=TodoItemStatus.NEEDS_ACTION),
+        TodoItem(uid="apples", summary="Apples", status=TodoItemStatus.NEEDS_ACTION),
+    ]
+    secondary.todo_items.append(
+        TodoItem(uid="pears", summary="Pears", status=TodoItemStatus.NEEDS_ACTION)
+    )
+
+    await sync_manager._async_sync(
+        "periodic_verification",
+        refresh_secondary=True,
+        allow_reload=False,
+        periodic_verification=True,
+    )
+
+    expected = {"Milk": "completed", "Apples": "needs_action", "Pears": "needs_action"}
+    assert {item.summary: item.status for item in primary.todo_items} == expected
+    assert {item.summary: item.status for item in secondary.todo_items} == expected
+    assert set(sync_manager._storage.saved["shadow"]) == {"milk", "apples", "pears"}
+    assert "operation_timings" not in sync_manager._storage.saved
+    assert "operation_timings" not in sync_manager.diagnostics
+    assert sync_manager.diagnostics["verification_interval_minutes"] == 60
+    assert sync_manager.status is SyncStatus.SYNCHRONIZED
+    assert sync_manager.hass.services.async_call.await_count == 4
+    provider.sync_todo_list_items.assert_awaited_once()
+    provider.async_update_listeners.assert_called_once()
+
+    exported = await async_get_config_entry_diagnostics(
+        sync_manager.hass, sync_manager.entry
+    )
+    operations = exported["runtime"]["operation_timings"]
+    assert operations["provider_refresh"]["last_success"]["duration_seconds"] == 1.25
+    assert operations["provider_refresh"]["last_success"]["mode"] == "alexa_full_sync"
+    for side in ("primary", "secondary"):
+        sample = operations["confirmation"][side]["last_success"]
+        assert sample["duration_seconds"] == 0.125
+        assert (
+            sample["sync_started_at"]
+            == operations["sync"]["last_success"]["started_at"]
+        )
+    assert operations["sync"]["last_success"]["duration_seconds"] == 2.5
+    assert operations["sync"]["last_attempt"] == operations["sync"]["last_success"]
+    assert operations["sync"]["last_failure"] is None
+
+
+@pytest.mark.asyncio
+async def test_provider_failure_retained_after_automatic_recovery(
+    pair, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    sync_manager, _lists, provider, clock = pair
+    original_shadow = sync_manager._shadow.copy()
+    private = "PRIVATE-TOKEN-9371"
+    original_query = provider.sync_todo_list_items.side_effect
+
+    async def fail_once():
+        provider.sync_todo_list_items.side_effect = original_query
+        assert (
+            sync_manager.operation_timings["provider_refresh"]["last_attempt"][
+                "duration_seconds"
+            ]
+            is None
+        )
+        clock.seconds += 0.5
+        raise ConnectionResetError(private)
+
+    provider.sync_todo_list_items.side_effect = fail_once
+    monkeypatch.setattr(manager_module, "next_retry_delay", Mock(return_value=0.0))
+    await sync_manager._async_sync(
+        "periodic_verification",
+        refresh_secondary=True,
+        allow_reload=False,
+        periodic_verification=True,
+    )
+
+    assert sync_manager._shadow == original_shadow
+    assert sync_manager._storage.saved["shadow"] == original_shadow
+    assert sync_manager.diagnostics["last_error_category"] == "provider_refresh_failed"
+    assert (
+        sync_manager.operation_timings["confirmation"]["primary"]["last_attempt"]
+        is None
+    )
+    await sync_manager._retry_task
+    await sync_manager._debounce_task
+
+    operations = sync_manager.operation_timings
+    failed = operations["provider_refresh"]["last_failure"]
+    assert failed["duration_seconds"] == 0.5
+    assert failed["stage"] == "query"
+    assert failed["exception_type"] == "ConnectionResetError"
+    assert failed["classification"] == "connection"
+    assert operations["provider_refresh"]["last_attempt"]["duration_seconds"] == 1.25
+    assert operations["sync"]["last_failure"]["category"] == "provider_refresh_failed"
+    assert operations["sync"]["last_success"]["trigger"] == "automatic_retry"
+    assert sync_manager.diagnostics["last_retry_result"] == "recovered"
+    assert sync_manager.diagnostics["last_error_category"] is None
+    assert sync_manager.status is SyncStatus.SYNCHRONIZED
+    assert provider.sync_todo_list_items.await_count == 2
+    provider.async_update_listeners.assert_called_once()
+    sync_manager.hass.services.async_call.assert_not_called()
+    assert private not in caplog.text
+    assert private not in repr(operations)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", ("primary", "secondary"))
+async def test_confirmation_timeout_retains_shadow_and_identifies_phase(
+    side, pair, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sync_manager, lists, provider, _clock = pair
+    original_shadow = sync_manager._shadow.copy()
+    source = lists["todo.secondary" if side == "primary" else "todo.primary"]
+    source.todo_items.append(
+        TodoItem(uid="apples", summary="Apples", status=TodoItemStatus.NEEDS_ACTION)
+    )
+    sync_manager.hass.services.async_call.side_effect = None
+    provider.sync_todo_list_items.side_effect = RuntimeError("PRIVATE-TOKEN-9371")
+    monkeypatch.setattr(manager_module, "CONFIRM_TIMEOUT_SECONDS", 0)
+    schedule_retry = Mock()
+    monkeypatch.setattr(sync_manager, "_schedule_retry", schedule_retry)
+
+    await sync_manager._async_sync(
+        "todo_items_changed",
+        refresh_secondary=False,
+        allow_reload=False,
+        periodic_verification=False,
+    )
+
+    assert sync_manager._shadow == original_shadow
+    assert sync_manager._storage.saved["shadow"] == original_shadow
+    schedule_retry.assert_called_once_with(periodic_verification=False)
+    operations = sync_manager.operation_timings
+    failed_sync = operations["sync"]["last_failure"]
+    assert failed_sync["category"] == "confirmation_timeout"
+    assert failed_sync["side"] == side
+    confirmation = operations["confirmation"][side]["last_failure"]
+    assert confirmation["operation"] == "reconcile_confirm"
+    assert confirmation["result"] == "timeout"
+    assert confirmation["duration_seconds"] == (0.125 if side == "primary" else 0.25)
+    if side == "primary":
+        assert operations["confirmation"]["secondary"]["last_attempt"] is None
+        provider.sync_todo_list_items.assert_not_called()
+    else:
+        provider.sync_todo_list_items.assert_awaited_once()
+        failure = operations["provider_refresh"]["last_failure"]
+        assert failure["classification"] == "unknown"
+        assert failure["trigger"] == "after_confirmation_timeout"
+    provider.async_update_listeners.assert_not_called()
