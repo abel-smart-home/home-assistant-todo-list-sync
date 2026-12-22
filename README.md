@@ -19,6 +19,12 @@
 
 Todo List Sync keeps two Home Assistant `todo` entities synchronized using a **persistent three-way reconciliation model**.
 
+**Stable release: 0.1.11.** This consolidates the diagnostic and stability
+improvements physically validated with the functional candidate
+`0.1.11-alpha.1` on December 21, 2026. The original cause of intermittent
+provider confirmation errors remains under investigation. See the
+[validation record](docs/TEST_PLAN.md#0111-physical-validation).
+
 The integration is **provider-agnostic by design** and can synchronize any two compatible Home Assistant `todo.*` entities that support create, update and delete operations. Its **primary design target and most thoroughly tested setup** is Home Assistant OS with a local Home Assistant to-do list as Primary and a shopping/to-do list exposed by Home Assistant's official **Alexa Devices** integration as Secondary.
 
 Typical design target:
@@ -90,9 +96,10 @@ Todo List Sync combines both behaviors while keeping synchronization logic insid
   - updating items;
   - deleting items.
 
-### HACS
+### Marketplace / HACS
 
-HACS is required only when using the recommended HACS installation method.
+Home Assistant 2026.11 and later include Marketplace. Earlier supported Core
+versions can install through HACS. Manual installation is also available.
 
 ### Recommended Alexa setup
 
@@ -113,7 +120,20 @@ Todo List Sync never asks for your Amazon email, password, cookies, TOTP secret 
 
 ## Installation
 
-### HACS — recommended
+### Marketplace (Core 2026.11 or later)
+
+[![Open Todo List Sync in Marketplace](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=abel-smart-home&repository=home-assistant-todo-list-sync&category=integration)
+
+1. Open **Settings → Marketplace → Add from link** and enter
+   `https://github.com/abel-smart-home/home-assistant-todo-list-sync`.
+2. Connect GitHub if prompted and select **Integration** if necessary.
+3. Install the stable `0.1.11` release, then restart Core if prompted.
+4. Add **Todo List Sync** in **Settings → Devices & services** and select the two lists.
+
+Existing HACS installations migrate their repository and update entity when
+using Marketplace. See the [official Marketplace guide](https://www.home-assistant.io/integrations/marketplace/).
+
+### HACS (supported Core versions before 2026.11)
 
 [![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=abel-smart-home&repository=home-assistant-todo-list-sync&category=integration)
 
@@ -150,6 +170,19 @@ to:
 Restart Home Assistant and add **Todo List Sync** from:
 
 **Settings → Devices & services → Add integration**
+
+### Updating and rollback
+
+Back up Home Assistant, including configuration and storage. For an existing
+0.1.10 or 0.1.11-alpha.1 entry, update to stable 0.1.11 in Marketplace or HACS
+and restart Core. Keep the existing integration entry, options, lists and
+stored shadow. If an installation is manual, replace the complete
+`custom_components/todo_list_sync/` directory using the official release.
+
+To revert, select [v0.1.10](https://github.com/abel-smart-home/home-assistant-todo-list-sync/releases/tag/v0.1.10)
+using your installer or replace the integration directory with that tagged
+version, then restart Core. Storage format 1 is compatible. Restore the
+pre-update backup if you need to recover the prior configuration or data.
 
 ---
 
@@ -434,6 +467,22 @@ Once an active item is tracked in the shadow:
 - completing it on either side is synchronized;
 - deleting that tracked completed item can also be reconciled.
 
+### Observed Alexa behavior
+
+In the owner's Mexican Alexa Devices setup, completing an item from Home
+Assistant or the Alexa mobile app left it completed on both lists. Completing
+it by Alexa voice or through `alexa.amazon.com.mx` removed it on Alexa, and
+the removal propagated to Home Assistant. These observations apply to the
+tested installation and region. Todo List Sync reconciles the state exposed
+by the provider.
+
+Bulk removal of completed items through the native Alexa entity in Home
+Assistant (VF-05-A) sometimes made items reappear and produced confirmation
+and WebSocket errors. The root cause remains unconfirmed. For that operation,
+the owner successfully removed completed items directly in Alexa, which
+propagated to Home Assistant while preserving pending items. See the
+[record and limitation](docs/TEST_PLAN.md#0111-physical-validation).
+
 ---
 
 ## Multi-instance/shared-list warning
@@ -500,6 +549,19 @@ Diagnostics deliberately exclude:
 - provider tokens.
 
 Raw provider exception text is not exposed directly when it could contain list content.
+
+Version 0.1.11 also exports `runtime.operation_timings` in the integration
+diagnostic download. It contains `sync`, `provider_refresh` and
+`confirmation` (with `primary` and `secondary`). Each operation exposes
+`last_attempt`, `last_success` and `last_failure`, elapsed
+`duration_seconds` measured using a monotonic clock, and the outcome.
+Provider refresh failures can include the failing stage, original exception
+type and typed classification. A confirmation timeout describes observed
+cache convergence, and secondary confirmation may include a fallback refresh.
+
+The timing fields live in memory and restart with the integration or Core.
+Use the persistent retry and periodic verification counters together with
+dated observations when evaluating long-term stability.
 
 ---
 
@@ -587,6 +649,10 @@ Changes are validated with:
 - `pytest`;
 - `ruff check`;
 - `ruff format --check`.
+
+The release validation matrix covers Core 2026.8.3, 2026.12.2 and
+2026.12.3. Physical validation was performed on the functional alpha.1
+candidate, and automated tests simulate provider behavior.
 
 The automated tests cover synchronization logic and runtime/recovery behavior including:
 

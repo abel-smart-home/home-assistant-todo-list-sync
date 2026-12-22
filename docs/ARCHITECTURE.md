@@ -49,7 +49,7 @@ The first synchronization uses active items only and performs a union. It never 
 
 Historical completed items are intentionally excluded.
 
-The initial confirmation is subset-based for safety. v0.1.6 performs a final semantic check after the writes; if a user added an active item during that window, a follow-up reconciliation is queued immediately instead of waiting for the periodic verification.
+The initial confirmation is subset-based for safety. A final semantic check after the writes queues a follow-up reconciliation immediately if a user added an active item during that window.
 
 ## Completed items after initialization
 
@@ -101,6 +101,9 @@ Cloud-backed list writes can be eventually consistent. After mutations, Todo Lis
 
 For Secondary confirmation timeouts, the provider refresh adapter receives one lightweight refresh opportunity.
 
+Debounce is 1.5 seconds, confirmation is 8 seconds and confirmation polls
+at 0.4 seconds. These values are unchanged in 0.1.11.
+
 A partial mutation is **not** enough to advance the shadow. The shadow remains at the previous common state until both sides converge.
 
 ## Bounded retry model
@@ -151,3 +154,27 @@ v0.1.6 no longer persists raw exception messages. Only structured fields are ret
 - exception type.
 
 Legacy v0.1.5 raw `last_error` values are replaced with `legacy_error_redacted` on load rather than being exposed again.
+
+## Operation timing diagnostics in 0.1.11
+
+`refresh.py` classifies refresh exceptions using typed evidence, including
+the explicit cause chain. It records lookup, query or notification phase
+when available, exception type and classification; ambiguous exceptions
+remain unknown. The manager retains the existing synchronization error
+category and retry behavior.
+
+`OperationTiming` measures elapsed seconds using a monotonic clock and
+retains the last attempt, last success and last failure separately. A
+running attempt has no final duration. The diagnostic download includes
+these under `runtime.operation_timings.sync`, `provider_refresh` and
+`confirmation.primary` / `confirmation.secondary`. Secondary confirmation
+can include its existing lightweight fallback refresh. The timing metadata
+resets at integration reload or Core restart. Counters such as periodic
+verification and total retries continue to persist via storage version 1.
+
+The separate storage observation remains open: the in-memory shadow
+assignment follows both confirmations and precedes the Store write. A
+write failure could leave the in-memory reference ahead of the last saved
+shadow. Its impact requires a focused injected-failure regression test
+before considering a change. VF-05-A and provider timeout causes are
+documented in the [physical validation record](TEST_PLAN.md#0111-physical-validation).
