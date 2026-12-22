@@ -59,6 +59,7 @@ from .sync_engine import (
     semantic_signature,
     semantic_state,
 )
+from .timing import OperationTiming
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -125,6 +126,12 @@ class TodoListSyncManager:
         self._last_periodic_verification_result: str | None = None
         self._last_periodic_refresh_mode: str | None = None
         self._periodic_verification_count = 0
+        self._sync_timing = OperationTiming()
+        self._provider_refresh_timing = OperationTiming()
+        self._confirmation_timings = {
+            "primary": OperationTiming(),
+            "secondary": OperationTiming(),
+        }
 
         self._retry_attempt = 0
         self._retry_count_total = 0
@@ -230,6 +237,18 @@ class TodoListSyncManager:
             "last_error_operation": self._last_error_operation,
             "last_error_side": self._last_error_side,
             "last_error_type": self._last_error_type,
+        }
+
+    @property
+    def operation_timings(self) -> dict[str, Any]:
+        """Return timings for the diagnostic download only."""
+        return {
+            "sync": self._sync_timing.diagnostics,
+            "provider_refresh": self._provider_refresh_timing.diagnostics,
+            "confirmation": {
+                side: timing.diagnostics
+                for side, timing in self._confirmation_timings.items()
+            },
         }
 
     async def async_setup(self) -> None:
@@ -580,94 +599,110 @@ class TodoListSyncManager:
             effective_reason = (
                 "periodic_verification" if periodic_verification else reason
             )
-            if periodic_verification:
-                self._last_periodic_verification_attempt = self._last_attempt
-                self._last_periodic_verification_result = "running"
-                self._last_periodic_refresh_mode = "not_run"
-            self._set_status(SyncStatus.SYNCING)
-            _LOGGER.debug("Starting Todo List Sync pass: %s", effective_reason)
+            with self._sync_timing.measure(
+                started_at=self._last_attempt, reason=effective_reason, trigger=reason
+            ) as attempt:
+                if periodic_verification:
+                    self._last_periodic_verification_attempt = self._last_attempt
+                    self._last_periodic_verification_result = "running"
+                    self._last_periodic_refresh_mode = "not_run"
+                self._set_status(SyncStatus.SYNCING)
+                _LOGGER.debug("Starting Todo List Sync pass: %s", effective_reason)
 
-            try:
-                self._bind_todo_item_listeners()
-                self._update_missing_repairs()
-
-                if not self._is_entity_available(self.primary_entity_id):
-                    self._update_pending_when_unavailable(primary_available=False)
-                    self._set_status(SyncStatus.WAITING_PRIMARY)
-                    self._cancel_retry("waiting_primary")
-                    if periodic_verification:
-                        self._last_periodic_verification_result = "waiting_primary"
-                        await self._async_save()
-                    return
-
-                if not self._is_entity_available(self.secondary_entity_id):
-                    self._update_pending_when_unavailable(primary_available=True)
-                    self._set_status(SyncStatus.WAITING_SECONDARY)
-                    self._cancel_retry("waiting_secondary")
-                    if periodic_verification:
-                        self._last_periodic_verification_result = "waiting_secondary"
-                        await self._async_save()
-                    return
-
-                if refresh_secondary:
-                    await self._async_refresh_secondary(allow_reload=allow_reload)
-                    if periodic_verification:
-                        self._last_periodic_refresh_mode = self._last_refresh_mode
-                    # A config-entry reload can replace the underlying Todo entity.
+                try:
                     self._bind_todo_item_listeners()
+                    self._update_missing_repairs()
 
-                if not self._initialized:
-                    await self._async_initial_sync()
-                else:
-                    await self._async_reconcile()
+                    if not self._is_entity_available(self.primary_entity_id):
+                        self._update_pending_when_unavailable(primary_available=False)
+                        self._set_status(SyncStatus.WAITING_PRIMARY)
+                        self._cancel_retry("waiting_primary")
+                        if periodic_verification:
+                            self._last_periodic_verification_result = "waiting_primary"
+                            await self._async_save()
+                        attempt["result"] = "waiting_primary"
+                        return
 
-                was_retrying = self._retry_attempt > 0
-                self._clear_error()
-                if was_retrying:
-                    self._last_retry_result = "recovered"
-                self._retry_attempt = 0
-                if self._retry_task and not self._retry_task.done():
-                    self._retry_task.cancel()
-                self._retry_task = None
+                    if not self._is_entity_available(self.secondary_entity_id):
+                        self._update_pending_when_unavailable(primary_available=True)
+                        self._set_status(SyncStatus.WAITING_SECONDARY)
+                        self._cancel_retry("waiting_secondary")
+                        if periodic_verification:
+                            self._last_periodic_verification_result = (
+                                "waiting_secondary"
+                            )
+                            await self._async_save()
+                        attempt["result"] = "waiting_secondary"
+                        return
 
-                if periodic_verification:
-                    self._last_periodic_verification = dt_util.utcnow().isoformat()
-                    self._last_periodic_verification_result = "synchronized"
-                    self._periodic_verification_count += 1
-                # Persist cleared error/retry metadata as well as any periodic
-                # result. This prevents an old error from reappearing after restart.
-                await self._async_save()
-                self._set_status(SyncStatus.SYNCHRONIZED)
-            except asyncio.CancelledError:
-                raise
-            except Exception as err:  # noqa: BLE001 - provider errors are heterogeneous
-                self._record_error(err)
-                if periodic_verification:
-                    self._last_periodic_verification_result = "error"
-                    if (
-                        self._last_periodic_refresh_mode == "not_run"
-                        and refresh_secondary
-                    ):
-                        self._last_periodic_refresh_mode = "error"
-                self._set_status(SyncStatus.ERROR)
-                # Do not log raw provider exception messages or chained service
-                # payloads: shopping-list summaries can be embedded in them.
-                _LOGGER.error(
-                    "Todo List Sync failed during %s: "
-                    "category=%s type=%s side=%s operation=%s",
-                    effective_reason,
-                    self._last_error_category,
-                    self._last_error_type,
-                    self._last_error_side,
-                    self._last_error_operation,
-                )
+                    if refresh_secondary:
+                        await self._async_refresh_secondary(allow_reload=allow_reload)
+                        if periodic_verification:
+                            self._last_periodic_refresh_mode = self._last_refresh_mode
+                        # A config-entry reload can replace the underlying Todo entity.
+                        self._bind_todo_item_listeners()
 
-                if self._rerun_requested:
+                    if not self._initialized:
+                        await self._async_initial_sync()
+                    else:
+                        await self._async_reconcile()
+
+                    was_retrying = self._retry_attempt > 0
+                    self._clear_error()
+                    if was_retrying:
+                        self._last_retry_result = "recovered"
                     self._retry_attempt = 0
-                    self._last_retry_result = "superseded"
-                else:
-                    self._schedule_retry(periodic_verification=periodic_verification)
-                await self._async_save()
+                    if self._retry_task and not self._retry_task.done():
+                        self._retry_task.cancel()
+                    self._retry_task = None
+
+                    if periodic_verification:
+                        self._last_periodic_verification = dt_util.utcnow().isoformat()
+                        self._last_periodic_verification_result = "synchronized"
+                        self._periodic_verification_count += 1
+                    # Persist cleared error/retry metadata as well as any periodic
+                    # result. This prevents an old error from reappearing after restart.
+                    await self._async_save()
+                    self._set_status(SyncStatus.SYNCHRONIZED)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as err:  # noqa: BLE001 - provider errors are heterogeneous
+                    self._record_error(err)
+                    attempt.update(
+                        result="error",
+                        category=self._last_error_category,
+                        operation=self._last_error_operation,
+                        side=self._last_error_side,
+                        exception_type=self._last_error_type,
+                    )
+                    if periodic_verification:
+                        self._last_periodic_verification_result = "error"
+                        if (
+                            self._last_periodic_refresh_mode == "not_run"
+                            and refresh_secondary
+                        ):
+                            self._last_periodic_refresh_mode = "error"
+                    self._set_status(SyncStatus.ERROR)
+                    # Do not log raw provider exception messages or chained service
+                    # payloads: shopping-list summaries can be embedded in them.
+                    _LOGGER.error(
+                        "Todo List Sync failed during %s: "
+                        "category=%s type=%s side=%s operation=%s",
+                        effective_reason,
+                        self._last_error_category,
+                        self._last_error_type,
+                        self._last_error_side,
+                        self._last_error_operation,
+                    )
+
+                    if self._rerun_requested:
+                        self._retry_attempt = 0
+                        self._last_retry_result = "superseded"
+                    else:
+                        self._schedule_retry(
+                            periodic_verification=periodic_verification
+                        )
+                    await self._async_save()
 
     async def _async_refresh_secondary(self, *, allow_reload: bool) -> None:
         """Refresh the secondary provider before a safety reconciliation."""
@@ -675,10 +710,10 @@ class TodoListSyncManager:
         self._suppress_events += 1
         try:
             try:
-                mode = await async_refresh_todo_provider(
-                    self.hass,
+                mode = await self._refresh_provider(
                     self.secondary_entity_id,
-                    allow_config_entry_reload=allow_reload,
+                    allow_reload=allow_reload,
+                    trigger="before_sync",
                 )
             except Exception as err:
                 raise SyncFailure(
@@ -690,6 +725,24 @@ class TodoListSyncManager:
             self._last_refresh_mode = mode
         finally:
             self._suppress_events -= 1
+
+    async def _refresh_provider(
+        self, entity_id: str, *, allow_reload: bool, trigger: str
+    ) -> str:
+        """Measure the existing provider refresh, including cache-only results."""
+        with self._provider_refresh_timing.measure(
+            trigger=trigger,
+            side=self._side_for_entity(entity_id),
+            sync_started_at=self._last_attempt,
+        ) as attempt:
+            mode = await async_refresh_todo_provider(
+                self.hass,
+                entity_id,
+                allow_config_entry_reload=allow_reload,
+                attempt=attempt,
+            )
+            attempt["mode"] = mode
+            return mode
 
     async def _async_initial_sync(self) -> None:
         """Perform the first non-destructive synchronization."""
@@ -723,7 +776,11 @@ class TodoListSyncManager:
         )
 
         if not await self._confirm_target(
-            self.primary_entity_id, desired, tracked_keys=set(desired), subset_ok=True
+            self.primary_entity_id,
+            desired,
+            operation="initial_confirm",
+            tracked_keys=set(desired),
+            subset_ok=True,
         ):
             raise SyncFailure(
                 "Primary list did not confirm the initial merge",
@@ -734,6 +791,7 @@ class TodoListSyncManager:
         if not await self._confirm_target(
             self.secondary_entity_id,
             desired,
+            operation="initial_confirm",
             tracked_keys=set(desired),
             subset_ok=True,
             refresh_on_timeout=True,
@@ -804,7 +862,10 @@ class TodoListSyncManager:
         )
 
         if not await self._confirm_target(
-            self.primary_entity_id, desired, tracked_keys=tracked_after
+            self.primary_entity_id,
+            desired,
+            operation="reconcile_confirm",
+            tracked_keys=tracked_after,
         ):
             raise SyncFailure(
                 "Primary list did not converge",
@@ -815,6 +876,7 @@ class TodoListSyncManager:
         if not await self._confirm_target(
             self.secondary_entity_id,
             desired,
+            operation="reconcile_confirm",
             tracked_keys=tracked_after,
             refresh_on_timeout=True,
         ):
@@ -889,6 +951,7 @@ class TodoListSyncManager:
                 await self._confirm_target(
                     entity_id,
                     interim_target,
+                    operation="add_then_complete",
                     tracked_keys=tracked_keys,
                     subset_ok=not allow_delete,
                     refresh_on_timeout=(entity_id == self.secondary_entity_id),
@@ -918,6 +981,31 @@ class TodoListSyncManager:
         entity_id: str,
         desired: dict[str, SyncItem],
         *,
+        operation: str,
+        tracked_keys: set[str],
+        subset_ok: bool = False,
+        refresh_on_timeout: bool = False,
+    ) -> bool:
+        """Measure the confirmation, including any existing fallback refresh."""
+        with self._confirmation_timings[self._side_for_entity(entity_id)].measure(
+            operation=operation, sync_started_at=self._last_attempt
+        ) as attempt:
+            confirmed = await self._wait_for_target(
+                entity_id,
+                desired,
+                tracked_keys=tracked_keys,
+                subset_ok=subset_ok,
+                refresh_on_timeout=refresh_on_timeout,
+            )
+            if not confirmed:
+                attempt["result"] = "timeout"
+            return confirmed
+
+    async def _wait_for_target(
+        self,
+        entity_id: str,
+        desired: dict[str, SyncItem],
+        *,
         tracked_keys: set[str],
         subset_ok: bool = False,
         refresh_on_timeout: bool = False,
@@ -938,15 +1026,14 @@ class TodoListSyncManager:
 
         if refresh_on_timeout:
             try:
-                mode = await async_refresh_todo_provider(
-                    self.hass, entity_id, allow_config_entry_reload=False
+                mode = await self._refresh_provider(
+                    entity_id, allow_reload=False, trigger="after_confirmation_timeout"
                 )
                 self._last_refresh_mode = mode
                 self._bind_todo_item_listeners()
             except Exception:  # noqa: BLE001
                 _LOGGER.debug(
-                    "Provider refresh after confirmation timeout failed for %s",
-                    entity_id,
+                    "Provider refresh after confirmation timeout failed",
                 )
             return self._target_matches(
                 entity_id, desired, tracked_keys, subset_ok=subset_ok

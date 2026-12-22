@@ -215,7 +215,81 @@ Expected:
 Before release, verify:
 
 ```text
-manifest.json version == const.py VERSION == 0.1.6
+manifest.json version == const.py VERSION == 0.1.11
 ```
 
 Also verify the repository contains no tracked `__pycache__/` directories or `*.pyc` files.
+
+## 0.1.11 physical validation
+
+Owner approval: December 21, 2026. Tested candidate: **0.1.11-alpha.1**,
+`172e6155852e4507475c069090a508aa1281be2f` (PR #11). The stable
+promotion retains the candidate's functional behavior.
+
+Environment: Raspberry Pi 5, HAOS 18.5, Core 2026.12.2 at start and
+2026.12.3 at finish, Alexa Devices secondary, Mexico, verification every
+60 minutes, Primary conflict policy. Campaign: December 17–21, 2026.
+
+| Case | Owner result |
+| --- | --- |
+| VF-01 | Installation and initial diagnostics satisfactory |
+| VF-02 | Add from Home Assistant — passed |
+| VF-03 | Add from Alexa — passed |
+| VF-04 | Completion in both directions — passed |
+| VF-05 | Individual deletion — passed |
+| VF-06 | Periodic verification — passed |
+| VF-07 | Persistence after Core restart — passed |
+| VF-08 | Prolonged stability — passed |
+| VF-05-A | Bulk removal of completed items through native Alexa entity in HAOS — limitation under investigation |
+
+On December 17 the owner observed a Secondary confirmation timeout and
+a WebSocket item-identifier-not-found error. Automatic recovery succeeded.
+The owner then used synchronization normally in both directions and
+reported no additional errors.
+
+### Anonymized diagnostics supplied by the owner
+
+| Field | After initial incident (Dec 17) | Final (Dec 21) |
+| --- | --- | --- |
+| periodic_verification_count | 2440 | 2541 |
+| retry_count_total | 63 | 63 |
+| pending_primary_to_secondary | 0 | 0 |
+| pending_secondary_to_primary | 0 | 0 |
+| status | synchronized | synchronized |
+| retry_attempt | Not provided | 0 |
+| shadow_item_count | Not provided | 8 |
+| conflicts_last_sync | Not provided | 0 |
+| last_error | Not provided | null |
+| last_retry_result | Not provided | recovered |
+| last_refresh_mode | Not provided | alexa_full_sync |
+| last_periodic_verification_result | Not provided | synchronized |
+
+Last retry: December 17, 08:27:21 (Mexicali local time). Last successful
+synchronization: December 21, 16:49:37 (Mexicali local time). The owner
+reported 101 additional successful periodic verifications, zero further
+retries, zero pending changes, no active error, and no observed impact
+on pending items. Approximately 104 hours 22 minutes elapsed between
+those recorded events. The interval includes any intervening Core
+restarts. In-memory timing fields reset at reload or restart, and the
+conclusion uses persistent counters plus the owner's report.
+
+### Alexa behavior in the tested installation
+
+- Completion through Home Assistant or the Alexa mobile app left the item
+  completed on both lists.
+- Completion using Alexa voice or `alexa.amazon.com.mx` removed the item
+  from Alexa, then deletion propagated correctly to HAOS.
+- VF-05-A: during bulk removal of completed items through the native
+  Alexa entity in HAOS, some items were removed then reappeared.
+  Confirmation and WebSocket errors occurred. Bulk removal directly in
+  Alexa succeeded and propagated to Home Assistant, preserving pending items.
+
+These observations are specific to the tested installation and region.
+The cause of VF-05-A remains unconfirmed (provider, cache, concurrency
+or integration interaction are hypotheses). The existing storage-write
+observation remains separate and unconfirmed. See
+[architecture](ARCHITECTURE.md#operation-timing-diagnostics-in-0111).
+
+The candidate was approved physically; the stable version is a
+versioning/documentation consolidation, subject to automated release
+gates. No physical installation of final 0.1.11 is claimed.

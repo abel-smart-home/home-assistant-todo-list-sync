@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.1.11 — Diagnostic and Stability Improvements
+
+- Promote the physically approved diagnostic-only candidate
+  `0.1.11-alpha.1` (`172e615`) to the stable version. Provider-refresh
+  exception classification and monotonic operation timings are retained.
+- The owner approved VF-01 through VF-08 on December 21, 2026, using
+  Raspberry Pi 5, HAOS 18.5, Core 2026.12.2 and 2026.12.3, and Alexa
+  Devices in Mexico. The last recorded retry was December 17. The final
+  diagnosis recorded 101 additional successful periodic verifications,
+  no additional retries and no pending changes.
+- VF-05-A (bulk completed-item removal via the native Alexa entity in
+  Home Assistant) remains under investigation. Bulk removal directly in
+  Alexa worked in this environment. The initial timeout and WebSocket
+  error recovered automatically; their root cause remains open.
+- Existing entries, storage version 1, options and synchronization
+  behavior are preserved. The [physical validation record](docs/TEST_PLAN.md)
+  distinguishes the experimental SHA from the stable publication.
+
+## 0.1.11-alpha.1 — Experimental diagnostics
+
+- Provider refresh failures retain the existing sync error category and report the failing phase, original exception type, and classification when the exception provides enough information. The metadata is limited to these fields.
+- Downloaded integration diagnostics include `runtime.operation_timings` for the sync pass, provider refresh, and confirmation on each side. Each operation separates the latest attempt, success, and failure and measures elapsed seconds using a monotonic clock. A running attempt has no final duration. These fields reset on integration reload or Home Assistant restart.
+- Synchronization, retry schedules, configuration, and persistent storage kept the behavior and format of `0.1.10`. This historical candidate was subsequently approved for 0.1.11.
+
+## 0.1.10 — 2026-08-31
+
+- Dedicated Latin American Spanish (`es-419`) localization for configuration, options, entities and Repairs.
+- Runtime and release version metadata were aligned. See the [stable 0.1.10 release](https://github.com/abel-smart-home/home-assistant-todo-list-sync/releases/tag/v0.1.10).
+
 ## 0.1.9 — 2026-08-31
 
 Home Assistant startup-listener lifecycle hotfix.
