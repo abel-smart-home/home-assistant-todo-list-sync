@@ -215,7 +215,7 @@ Expected:
 Before release, verify:
 
 ```text
-manifest.json version == const.py VERSION == 0.1.11
+manifest.json version == const.py VERSION == 0.1.12-alpha.1
 ```
 
 Also verify the repository contains no tracked `__pycache__/` directories or `*.pyc` files.
@@ -293,3 +293,47 @@ observation remains separate and unconfirmed. See
 The candidate was approved physically; the stable version is a
 versioning/documentation consolidation, subject to automated release
 gates. No physical installation of final 0.1.11 is claimed.
+
+## 0.1.12-alpha.1 validation
+
+The automated suite in `tests/test_reconcile_concurrent_edits.py` uses Core's
+`todo` services, item subscriptions and persistent Store. It exercises one-second
+bursts, edits 15 seconds apart, edits during secondary writes and primary
+confirmation, delayed or failed writes, and automatic recovery. Tests inspect raw
+items and UIDs, compare the shadow and reload persisted state. An optional local
+run sets `TODO_LIST_SYNC_TEST_NATIVE_PRIMARY=1` to use Core's own Local To-do
+provider with its normal `ical` dependency installed. The secondary remains
+simulated in both configurations.
+
+| Laboratory configuration | Checks passed |
+| --- | --- |
+| Core 2026.8.3, 2026.12.2, 2026.12.3 and 2026.12.4, two simulated providers | 62 per Core version |
+| Core 2026.12.4, Local To-do primary and simulated secondary | 18 concurrency regressions |
+
+Physical validation is pending. Use Raspberry Pi 5, HAOS 18.5 and the reported
+Core 2026.12.4 configuration. Keep primary conflict priority, 60-minute
+verification and the original synchronization timings. Start from a backup and
+use dedicated lists with synthetic item titles.
+
+1. Opt in to `v0.1.12-alpha.1` in Marketplace, restart Core, and confirm the
+   integration version and existing pairing. Add, complete and delete an item
+   in each direction. Check the UID, count and status in each underlying list.
+2. From Local To-do, add several items, complete several tracked items and mix
+   both operations. Repeat with approximately one second and 15 seconds between
+   edits. Compare both lists after each series and retain one unrelated item on
+   each list to detect unintended changes.
+3. Add a test item and complete it before the initial copy is confirmed. Repeat
+   with deletion and a different title. Check for duplicate active/completed
+   copies and verify eventual convergence. If the operations finish before a
+   synchronization starts, repeat until they overlap with a running pass.
+4. Check normal completion from the Alexa mobile app and the known deletion
+   behavior from voice or web. Exercise individual deletes separately from the
+   still-open VF-05-A case of bulk deletion from the native Alexa entity.
+5. Confirm recovery after a temporary provider outage with the test lists.
+   Allow a periodic verification, restart Core once both lists converge, and
+   confirm the same items and states. Record any timeout with its trigger,
+   side, operation, timing and recovery result. Strip all item names, provider
+   IDs and tokens before sharing logs.
+6. Record the physical results and the subsequent stability period for owner
+   approval. For rollback, select `v0.1.11` in Marketplace, turn off pre-release
+   updates, restart Core and confirm the existing entry and stored state.

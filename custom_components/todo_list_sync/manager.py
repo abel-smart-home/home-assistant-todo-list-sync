@@ -47,6 +47,7 @@ from .const import (
     verification_delta,
 )
 from .model import STATUS_COMPLETED, STATUS_NEEDS_ACTION, SyncItem
+from .reconcile_attempt import ReconcileAttempt
 from .refresh import async_refresh_todo_provider
 from .repairs import clear_missing_list_issue, create_missing_list_issue
 from .retry import next_retry_delay
@@ -108,6 +109,9 @@ class TodoListSyncManager:
 
         self._storage = SyncStorage(hass, entry.entry_id)
         self._shadow: dict[str, SyncItem] = {}
+        self._reconcile_progress: dict[str, SyncItem | None] = {}
+        self._reconcile_attempt: ReconcileAttempt | None = None
+        self._provider_operation_entity: str | None = None
         self._initialized = False
         self._enabled = True
         self._last_sync: str | None = None
@@ -536,6 +540,20 @@ class TodoListSyncManager:
                 previous = self._todo_item_signatures.get(_entity_id)
                 self._todo_item_signatures[_entity_id] = signature
 
+                attempt = self._reconcile_attempt
+                if attempt is not None and self._enabled:
+                    current = self._snapshot_entity(
+                        current_entity, tracked_keys=attempt.tracked_keys
+                    )
+                    if attempt.observe(
+                        _entity_id,
+                        current,
+                        from_provider_operation=_entity_id
+                        == self._provider_operation_entity,
+                    ):
+                        # Verify the other writes before recalculating the target.
+                        return
+
                 # Keep the cache fresh even for our own provider writes, but do not
                 # recursively schedule synchronization while events are suppressed.
                 if self._suppress_events or not self._enabled:
@@ -644,8 +662,16 @@ class TodoListSyncManager:
 
                     if not self._initialized:
                         await self._async_initial_sync()
-                    else:
-                        await self._async_reconcile()
+                    elif not await self._async_reconcile():
+                        if not self._rerun_requested:
+                            self._pending_reason = "todo_items_changed"
+                            self._rerun_requested = True
+                        if periodic_verification:
+                            self._last_periodic_verification_result = "superseded"
+                            self._pending_periodic_verification = True
+                            self._pending_refresh_secondary |= refresh_secondary
+                        attempt["result"] = "superseded"
+                        return
 
                     was_retrying = self._retry_attempt > 0
                     self._clear_error()
@@ -735,12 +761,16 @@ class TodoListSyncManager:
             side=self._side_for_entity(entity_id),
             sync_started_at=self._last_attempt,
         ) as attempt:
-            mode = await async_refresh_todo_provider(
-                self.hass,
-                entity_id,
-                allow_config_entry_reload=allow_reload,
-                attempt=attempt,
-            )
+            self._provider_operation_entity = entity_id
+            try:
+                mode = await async_refresh_todo_provider(
+                    self.hass,
+                    entity_id,
+                    allow_config_entry_reload=allow_reload,
+                    attempt=attempt,
+                )
+            finally:
+                self._provider_operation_entity = None
             attempt["mode"] = mode
             return mode
 
@@ -817,20 +847,23 @@ class TodoListSyncManager:
         self._queue_followup_for_initial_extras(desired)
         await self._async_save()
 
-    async def _async_reconcile(self) -> None:
-        """Perform a three-way reconciliation against the persisted shadow."""
+    async def _async_reconcile(self) -> bool:
+        """Reconcile and commit a confirmed result, or queue a fresh pass."""
 
         primary_entity = self._require_todo_entity(self.primary_entity_id)
         secondary_entity = self._require_todo_entity(self.secondary_entity_id)
         self._validate_entity_features(primary_entity, self.primary_entity_id)
         self._validate_entity_features(secondary_entity, self.secondary_entity_id)
 
-        tracked_keys = set(self._shadow)
+        # A completed write from an interrupted pass must not look like a new
+        # peer edit. Use observed progress in memory only for the next merge.
+        base = self._shadow | self._reconcile_progress
+        tracked_keys = base.keys()
         primary = self._snapshot_entity(primary_entity, tracked_keys=tracked_keys)
         secondary = self._snapshot_entity(secondary_entity, tracked_keys=tracked_keys)
 
         result = reconcile_three_way(
-            self._shadow,
+            {key: item for key, item in base.items() if item is not None},
             primary,
             secondary,
             policy=self.conflict_policy,
@@ -845,54 +878,85 @@ class TodoListSyncManager:
         )
         self._notify_entities()
 
-        tracked_after = set(self._shadow) | set(desired)
-        await self._apply_target(
-            self.primary_entity_id,
-            primary,
-            desired,
-            allow_delete=True,
-            tracked_keys=tracked_after,
-        )
-        await self._apply_target(
-            self.secondary_entity_id,
-            secondary,
-            desired,
-            allow_delete=True,
-            tracked_keys=tracked_after,
-        )
+        tracked_after = tracked_keys | desired.keys()
+        snapshots = {
+            self.primary_entity_id: primary,
+            self.secondary_entity_id: secondary,
+        }
+        attempt = ReconcileAttempt(desired, tracked_after, snapshots)
+        self._reconcile_attempt = attempt
+        try:
+            for entity_id, current in snapshots.items():
+                await self._apply_target(
+                    entity_id,
+                    current,
+                    desired,
+                    allow_delete=True,
+                    tracked_keys=tracked_after,
+                )
 
-        if not await self._confirm_target(
-            self.primary_entity_id,
-            desired,
-            operation="reconcile_confirm",
-            tracked_keys=tracked_after,
+            for entity_id in snapshots:
+                side = self._side_for_entity(entity_id)
+                if not await self._confirm_target(
+                    entity_id,
+                    desired,
+                    operation="reconcile_confirm",
+                    tracked_keys=tracked_after,
+                    refresh_on_timeout=side == "secondary",
+                ):
+                    raise SyncFailure(
+                        "List did not converge",
+                        category="confirmation_timeout",
+                        operation="reconcile_confirm",
+                        side=side,
+                    )
+        except SyncFailure:
+            # A second read failure must not replace the original error.
+            with suppress(Exception):
+                self._capture_reconcile_progress(attempt, base)
+            raise
+        finally:
+            self._reconcile_attempt = None
+
+        # One side may have changed during the other side's confirmation.
+        latest = self._capture_reconcile_progress(attempt, base)
+        for entity_id in snapshots:
+            if entity_id not in latest or not attempt.confirms(
+                entity_id, latest[entity_id], desired
+            ):
+                raise SyncFailure(
+                    "List changed after confirmation",
+                    category="confirmation_changed",
+                    operation="reconcile_confirm",
+                    side=self._side_for_entity(entity_id),
+                )
+        if any(
+            semantic_signature(current) != semantic_signature(desired)
+            for current in latest.values()
         ):
-            raise SyncFailure(
-                "Primary list did not converge",
-                category="confirmation_timeout",
-                operation="reconcile_confirm",
-                side="primary",
-            )
-        if not await self._confirm_target(
-            self.secondary_entity_id,
-            desired,
-            operation="reconcile_confirm",
-            tracked_keys=tracked_after,
-            refresh_on_timeout=True,
-        ):
-            raise SyncFailure(
-                "Secondary list did not converge",
-                category="confirmation_timeout",
-                operation="reconcile_confirm",
-                side="secondary",
-            )
+            return False
 
         # Only here, after both sides confirm, may the common shadow advance.
         self._shadow = desired
+        self._reconcile_progress.clear()
         self._pending_primary_to_secondary = 0
         self._pending_secondary_to_primary = 0
         self._last_sync = dt_util.utcnow().isoformat()
         await self._async_save()
+        return True
+
+    def _capture_reconcile_progress(
+        self, attempt: ReconcileAttempt, base: dict[str, SyncItem | None]
+    ) -> dict[str, dict[str, SyncItem]]:
+        latest = {}
+        for entity_id in (self.primary_entity_id, self.secondary_entity_id):
+            if (entity := self._get_todo_entity(entity_id)) is not None:
+                latest[entity_id] = self._snapshot_entity(
+                    entity, tracked_keys=attempt.tracked_keys
+                )
+        if self.primary_entity_id in latest and self.secondary_entity_id in latest:
+            self._reconcile_progress.update(attempt.confirmed_progress(latest, base))
+        return latest
 
     async def _apply_target(
         self,
@@ -1056,6 +1120,14 @@ class TodoListSyncManager:
             return False
         current = self._snapshot_entity(entity, tracked_keys=tracked_keys)
 
+        attempt = self._reconcile_attempt
+        if (
+            not subset_ok
+            and attempt is not None
+            and tracked_keys is attempt.tracked_keys
+        ):
+            return attempt.confirms(entity_id, current, desired)
+
         if subset_ok:
             return all(
                 semantic_state(current.get(key)) == semantic_state(desired_item)
@@ -1075,6 +1147,7 @@ class TodoListSyncManager:
         """Call one standard Home Assistant to-do service."""
 
         payload = {"entity_id": entity_id, **data}
+        self._provider_operation_entity = entity_id
         try:
             await self.hass.services.async_call(
                 TODO_DOMAIN,
@@ -1089,6 +1162,8 @@ class TodoListSyncManager:
                 operation=service,
                 side=self._side_for_entity(entity_id),
             ) from err
+        finally:
+            self._provider_operation_entity = None
 
     def _snapshot_entity(
         self,
