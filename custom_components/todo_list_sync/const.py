@@ -7,7 +7,7 @@ from enum import StrEnum
 
 DOMAIN = "todo_list_sync"
 NAME = "Todo List Sync"
-VERSION = "0.1.11"
+VERSION = "0.1.12-alpha.1"
 
 CONF_PRIMARY_ENTITY = "primary_entity"
 CONF_SECONDARY_ENTITY = "secondary_entity"

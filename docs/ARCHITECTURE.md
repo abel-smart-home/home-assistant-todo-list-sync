@@ -53,7 +53,10 @@ The initial confirmation is subset-based for safety. A final semantic check afte
 
 ## Completed items after initialization
 
-A completed item is read only when its normalized key is already present in the shadow. This synchronizes completion of tracked active items without importing unrelated historical completed entries.
+A completed item is read when its normalized key is tracked by the persistent
+shadow, the current reconciliation target or confirmed progress from a preceding
+pass. This propagates completion of newly copied active items and keeps unrelated
+historical completed entries out of reconciliation.
 
 If a provider contains both a completed and an active item with the same normalized name, the active item wins the logical snapshot.
 
@@ -64,6 +67,13 @@ The manager subscribes directly to each loaded `TodoListEntity.async_subscribe_u
 Semantic signatures suppress provider/coordinator notifications when membership and active/completed state did not change.
 
 Events are debounced. A synchronization already in progress is never cancelled; new changes are coalesced into one follow-up pass.
+
+During reconciliation, the manager records semantic transitions from item
+notifications on both lists. A transition is evidence of an independent edit
+when it occurs outside that provider's own service or refresh operation and
+the notification does not change keys the reconciliation planned to write on
+that list. This includes a local change arriving while the secondary writes.
+The live item state must still match the observed transition when confirmed.
 
 ## Startup and provider verification
 
@@ -102,9 +112,22 @@ Cloud-backed list writes can be eventually consistent. After mutations, Todo Lis
 For Secondary confirmation timeouts, the provider refresh adapter receives one lightweight refresh opportunity.
 
 Debounce is 1.5 seconds, confirmation is 8 seconds and confirmation polls
-at 0.4 seconds. These values are unchanged in 0.1.11.
+at 0.4 seconds.
 
-A partial mutation is **not** enough to advance the shadow. The shadow remains at the previous common state until both sides converge.
+A pass whose target was superseded is recorded as `superseded` and queues a
+debounced follow-up. Confirmations still require evidence of all unaffected
+writes. Each changed key retains its prior target in memory when the two fresh
+snapshots corroborate that target or the observed independent edit. A follow-up
+or retry uses this progress in its merge. This prevents the active peer copy
+from looking like a new peer addition after the source completes or deletes it.
+
+The persistent shadow advances only once both lists confirm the same target.
+An unexplained mismatch retains the confirmation and retry behavior, including
+the secondary refresh fallback. A mismatch found after one side confirmed and
+before the result is saved is logged as `confirmation_changed` if there is no
+corroborating edit. Progress for an interrupted pass lives in memory and is
+lost on reload or Core restart. Notifications that mix changes to planned
+write keys or run during that same provider's operation are treated conservatively.
 
 ## Bounded retry model
 

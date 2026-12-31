@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.12-alpha.1 — Experimental OBS-011-01 correction
+
+- Recalculate when an observed independent edit supersedes the target during
+  reconciliation. Keep real provider write and confirmation failures visible.
+- Use confirmed per-item progress in memory on a follow-up or retry. This
+  preserves completion or deletion of a new item already copied to its peer,
+  including when another write in the same pass fails.
+- Check raw item counts, UIDs, states and stored reconciliation state in the
+  regression suite. Run the suite on Core 2026.8.3, 2026.12.2, 2026.12.3 and
+  2026.12.4. Physical Alexa Devices validation is pending.
+- Keep the minimum Core version, conflict policy, storage format 1 and the
+  original debounce, confirmation, polling and retry intervals.
+- The known Alexa completed-item bulk removal and Store-write observations
+  remain open. [Candidate and physical validation records](docs/TEST_PLAN.md#0112-alpha1-validation)
+
 ## 0.1.11 — Diagnostic and Stability Improvements
 
 - Promote the physically approved diagnostic-only candidate

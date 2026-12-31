@@ -19,11 +19,16 @@
 
 Todo List Sync keeps two Home Assistant `todo` entities synchronized using a **persistent three-way reconciliation model**.
 
-**Stable release: 0.1.11.** This consolidates the diagnostic and stability
+**Stable release `0.1.11`.** This consolidates the diagnostic and stability
 improvements physically validated with the functional candidate
-`0.1.11-alpha.1` on December 21, 2026. The original cause of intermittent
-provider confirmation errors remains under investigation. See the
+`0.1.11-alpha.1` on December 21, 2026. See the
 [validation record](docs/TEST_PLAN.md#0111-physical-validation).
+
+**Experimental candidate `0.1.12-alpha.1`.** This addresses the primary
+confirmation timeouts reproduced in OBS-011-01, including duplication when
+a new item is completed before its first synchronization is confirmed.
+Validation with a physical Alexa Devices list on Raspberry Pi 5 is pending.
+[Candidate validation plan](docs/TEST_PLAN.md#0112-alpha1-validation)
 
 The integration is **provider-agnostic by design** and can synchronize any two compatible Home Assistant `todo.*` entities that support create, update and delete operations. Its **primary design target and most thoroughly tested setup** is Home Assistant OS with a local Home Assistant to-do list as Primary and a shopping/to-do list exposed by Home Assistant's official **Alexa Devices** integration as Secondary.
 
@@ -133,6 +138,13 @@ Todo List Sync never asks for your Amazon email, password, cookies, TOTP secret 
 Existing HACS installations migrate their repository and update entity when
 using Marketplace. See the [official Marketplace guide](https://www.home-assistant.io/integrations/marketplace/).
 
+#### Opt in to the experimental candidate
+
+1. Back up your Home Assistant configuration and storage. Use dedicated test lists.
+2. Open the repository in **Settings → Marketplace** and select **Include pre-releases** in its menu, or select **Install another version** and choose `v0.1.12-alpha.1`.
+3. Install the candidate and restart Core when prompted. Keep the existing Todo List Sync entry, paired lists and options.
+4. Run the [candidate validation plan](docs/TEST_PLAN.md#0112-alpha1-validation).
+
 ### HACS (supported Core versions before 2026.11)
 
 [![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=abel-smart-home&repository=home-assistant-todo-list-sync&category=integration)
@@ -179,10 +191,13 @@ and restart Core. Keep the existing integration entry, options, lists and
 stored shadow. If an installation is manual, replace the complete
 `custom_components/todo_list_sync/` directory using the official release.
 
-To revert, select [v0.1.10](https://github.com/abel-smart-home/home-assistant-todo-list-sync/releases/tag/v0.1.10)
-using your installer or replace the integration directory with that tagged
-version, then restart Core. Storage format 1 is compatible. Restore the
-pre-update backup if you need to recover the prior configuration or data.
+To roll back `0.1.12-alpha.1`, use **Install another version** to select
+`v0.1.11`, disable **Include pre-releases** if enabled, and restart Core.
+For a manual installation, replace the complete integration directory with the
+`v0.1.11` files and restart Core. Keep the existing entry and storage format 1.
+To roll back stable `0.1.11`, select `v0.1.10` in your installer or replace the
+directory with that tagged version and restart Core. Restore the pre-update
+backup if you need to recover the prior configuration or data. [Stable releases](https://github.com/abel-smart-home/home-assistant-todo-list-sync/releases)
 
 ---
 
